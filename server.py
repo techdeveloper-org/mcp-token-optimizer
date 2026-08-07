@@ -25,15 +25,20 @@ Tools (10):
 
 import ast as ast_module
 import hashlib
+import inspect
 import json
+import logging
+import os
 import re
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Annotated
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+from pydantic import Field
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from utils.path_resolver import get_config_dir
+from utils.path_resolver import get_data_dir, get_tool_opt_log
 
 # mcp 2.0 renamed FastMCP to MCPServer and moved it to mcp.server.mcpserver.
 # Both names are probed so this server runs under either major version; the
@@ -42,6 +47,12 @@ try:
     from mcp.server.mcpserver import MCPServer
 except ImportError:  # mcp < 2.0
     from mcp.server.fastmcp import FastMCP as MCPServer
+
+try:
+    from mcp.types import ToolAnnotations
+except ImportError:  # very old SDK without the annotations model
+    ToolAnnotations = None
+
 from base.response import to_json
 from base.decorators import mcp_tool_handler
 from base.persistence import JsonlAppender
@@ -51,39 +62,193 @@ mcp = MCPServer(
     instructions="Custom token & context optimization (60-85% reduction)"
 )
 
+_LOG = logging.getLogger("token_optimizer")
+
+
+def _configure_logging():
+    """Attach a stderr handler so log output never corrupts the stdio channel.
+
+    stdout carries newline-delimited JSON-RPC frames; anything else written
+    there breaks the transport, so all diagnostics go to stderr.
+    """
+    if not _LOG.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        _LOG.addHandler(handler)
+    _LOG.propagate = False
+    level_name = os.environ.get("TOKEN_OPTIMIZER_LOG_LEVEL", "INFO").upper()
+    _LOG.setLevel(getattr(logging, level_name, logging.INFO))
+
+
+_configure_logging()
+
+
+def _log_event(level, event, **fields):
+    """Emit one structured, single-line JSON log record.
+
+    Args:
+        level: Standard ``logging`` level constant.
+        event: Short machine-readable event name.
+        **fields: Additional key/value pairs to include in the record.
+    """
+    payload = {"event": event}
+    payload.update(fields)
+    _LOG.log(level, json.dumps(payload, default=str))
+
+
+_TOOL_KWARGS = set(inspect.signature(mcp.tool).parameters)
+
+
+def _tool(**kwargs):
+    """Register an MCP tool, dropping kwargs the installed SDK does not accept.
+
+    ``annotations`` and ``structured_output`` were added to FastMCP at
+    different points and requirements.txt only pins ``mcp>=1.0.0``, so
+    unsupported keywords are filtered rather than raising at import time.
+
+    Args:
+        **kwargs: Keyword arguments for the underlying ``mcp.tool`` decorator.
+
+    Returns:
+        The decorator returned by ``mcp.tool``.
+    """
+    supported = {key: value for key, value in kwargs.items() if key in _TOOL_KWARGS}
+    return mcp.tool(**supported)
+
+
+def _annotations(title, read_only, destructive, idempotent, open_world=False):
+    """Build a ``ToolAnnotations`` object, or None on an SDK without the model.
+
+    An omitted annotation set is read by the specification as the least-safe
+    possible declaration, so every tool here declares all four hints.
+
+    Args:
+        title: Human-readable tool title.
+        read_only: True when the tool performs no writes.
+        destructive: True when the tool's effect is irreversible.
+        idempotent: True when repeat calls with identical arguments have the
+            same cumulative effect as a single call.
+        open_world: True when the tool reaches an external or open-ended system.
+
+    Returns:
+        A ``ToolAnnotations`` instance, or None when unavailable.
+    """
+    if ToolAnnotations is None:
+        return None
+    return ToolAnnotations(
+        title=title,
+        readOnlyHint=read_only,
+        destructiveHint=destructive,
+        idempotentHint=idempotent,
+        openWorldHint=open_world,
+    )
+
+
+def _env_int(name, default):
+    """Read a positive int from the environment, falling back on bad input.
+
+    Args:
+        name: Environment variable name.
+        default: Value used when unset, unparseable, or non-positive.
+
+    Returns:
+        The resolved int.
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        _log_event(logging.WARNING, "invalid_env_value", name=name, value=raw, using=default)
+        return default
+    if value <= 0:
+        _log_event(logging.WARNING, "non_positive_env_value", name=name, value=value, using=default)
+        return default
+    return value
+
+
 # Paths
-MEMORY_PATH = get_config_dir()
-LOGS_PATH = MEMORY_PATH / "logs"
-OPTIMIZATION_LOG = LOGS_PATH / "tool-optimization.jsonl"
+MEMORY_PATH = get_data_dir()
+OPTIMIZATION_LOG = get_tool_opt_log()
+LOGS_PATH = OPTIMIZATION_LOG.parent
 
 # Structured logger for optimization events
 _opt_logger = JsonlAppender(OPTIMIZATION_LOG)
 CONTEXT_BUDGET_BYTES = 200 * 1024  # 200KB budget
 
-# Track file access counts (in-process cache)
+# Track file access counts (in-process cache, bounded to avoid unbounded growth)
 _file_access_count = {}
+_MAX_TRACKED_FILES = _env_int("TOKEN_OPTIMIZER_MAX_TRACKED_FILES", 5000)
+
+# Bounds on inputs and scans
+_MAX_CONTEXT_BYTES = _env_int("TOKEN_OPTIMIZER_MAX_CONTEXT_BYTES", 8 * 1024 * 1024)
+_MAX_STATS_LINES = _env_int("TOKEN_OPTIMIZER_MAX_STATS_LINES", 200000)
+_MAX_BUDGET_SCAN_FILES = _env_int("TOKEN_OPTIMIZER_MAX_BUDGET_SCAN_FILES", 50000)
 
 # Dedup constants
 _DEDUP_MIN_SAVINGS = 0.20  # 20% threshold
 _DEDUP_PRIORITY = ["srs", "readme", "claude_md"]
 
 
+def _count_lines(path):
+    """Count newline-delimited lines in a file, closing the handle explicitly.
+
+    Args:
+        path: Path to the file to count.
+
+    Returns:
+        Number of lines in the file.
+    """
+    with open(path, "rb") as handle:
+        return sum(1 for _ in handle)
+
+
+def _record_access(file_path):
+    """Increment the in-process access counter for a file path.
+
+    The counter map is cleared once it exceeds the configured cap so a
+    long-lived server cannot accumulate an unbounded number of path keys.
+
+    Args:
+        file_path: Path string used as the counter key.
+
+    Returns:
+        The updated access count for this path.
+    """
+    if len(_file_access_count) >= _MAX_TRACKED_FILES and file_path not in _file_access_count:
+        _log_event(
+            logging.INFO,
+            "access_counter_reset",
+            tracked_files=len(_file_access_count),
+            cap=_MAX_TRACKED_FILES,
+        )
+        _file_access_count.clear()
+    _file_access_count[file_path] = _file_access_count.get(file_path, 0) + 1
+    return _file_access_count[file_path]
+
+
 # =============================================================================
 # TOOL 1: OPTIMIZE ANY TOOL CALL (Interceptor)
 # =============================================================================
 
-@mcp.tool()
+@_tool(
+    annotations=_annotations("Optimize a tool call", True, False, True),
+    structured_output=False,
+)
 @mcp_tool_handler
-def optimize_tool_call(tool_name: str, params: str = "{}") -> str:
+def optimize_tool_call(
+    tool_name: Annotated[str, Field(description="Tool name to optimize for: Read, Grep, Glob, Bash, Edit, or Write. Matched case-insensitively.")],
+    params: Annotated[str, Field(description="JSON object string of the parameters that would be passed to the tool. Invalid JSON is treated as an empty object.")] = "{}",
+) -> str:
     """Intercept and optimize any Claude tool call before execution.
 
     Applies tool-specific optimizations (head_limit, offset/limit, path
     restriction, output_mode selection) and returns optimized parameters
     with suggestions and estimated token savings.
 
-    Args:
-        tool_name: Tool name (Read, Grep, Glob, Bash, Edit, Write)
-        params: JSON string of tool parameters
+    Use this before issuing a large or exploratory tool call. It only inspects
+    files to size them; it never modifies anything.
     """
     try:
         p = json.loads(params)
@@ -134,6 +299,14 @@ def optimize_tool_call(tool_name: str, params: str = "{}") -> str:
 
 
 def _optimize_read(p: dict):
+    """Suggest offset/limit and alternative strategies for a Read call.
+
+    Args:
+        p: Original Read parameters.
+
+    Returns:
+        Tuple of (optimized params, suggestion list, estimated token savings).
+    """
     file_path = p.get("file_path", "")
     offset = p.get("offset")
     limit = p.get("limit")
@@ -141,13 +314,12 @@ def _optimize_read(p: dict):
     suggestions = []
     savings = 0
 
-    # Track access
-    _file_access_count[file_path] = _file_access_count.get(file_path, 0) + 1
+    access_count = _record_access(file_path)
 
     path = Path(file_path)
     if path.exists() and path.is_file():
         try:
-            line_count = sum(1 for _ in open(path, "rb"))
+            line_count = _count_lines(path)
 
             # Large file without offset/limit
             if line_count > 500 and offset is None and limit is None:
@@ -166,9 +338,9 @@ def _optimize_read(p: dict):
                 )
 
             # Frequent access -> cache suggestion
-            if _file_access_count[file_path] >= 3:
+            if access_count >= 3:
                 suggestions.append(
-                    f"Cache opportunity: accessed {_file_access_count[file_path]} times"
+                    f"Cache opportunity: accessed {access_count} times"
                 )
 
             # Code file -> suggest AST navigation instead
@@ -178,13 +350,28 @@ def _optimize_read(p: dict):
                     "Consider ast_navigate_code for structure (80-95% savings)"
                 )
 
-        except Exception:
-            pass
+        except OSError as exc:
+            _log_event(
+                logging.WARNING,
+                "read_optimization_probe_failed",
+                file_path=file_path,
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
+            suggestions.append(f"Could not size file for optimization: {exc}")
 
     return optimized, suggestions, savings
 
 
 def _optimize_grep(p: dict):
+    """Enforce head_limit and output_mode defaults for a Grep call.
+
+    Args:
+        p: Original Grep parameters.
+
+    Returns:
+        Tuple of (optimized params, suggestion list, estimated token savings).
+    """
     pattern = p.get("pattern", "")
     head_limit = p.get("head_limit")
     output_mode = p.get("output_mode")
@@ -212,6 +399,14 @@ def _optimize_grep(p: dict):
 
 
 def _optimize_glob(p: dict):
+    """Flag overly broad Glob patterns and missing path restrictions.
+
+    Args:
+        p: Original Glob parameters.
+
+    Returns:
+        Tuple of (optimized params, suggestion list, estimated token savings).
+    """
     pattern = p.get("pattern", "")
     path = p.get("path")
     optimized = dict(p)
@@ -228,6 +423,14 @@ def _optimize_glob(p: dict):
 
 
 def _optimize_bash(p: dict):
+    """Suggest output limiting and parallelization for a Bash command.
+
+    Args:
+        p: Original Bash parameters.
+
+    Returns:
+        Tuple of (optimized params, suggestion list, estimated token savings).
+    """
     command = p.get("command", "")
     optimized = dict(p)
     suggestions = []
@@ -258,13 +461,20 @@ def _optimize_bash(p: dict):
 
 
 def _optimize_edit(p: dict):
+    """Check that an Edit's old_string occurs exactly once in the target file.
+
+    Args:
+        p: Original Edit parameters.
+
+    Returns:
+        Tuple of (optimized params, suggestion list, estimated token savings).
+    """
     file_path = p.get("file_path", "")
     old_string = p.get("old_string", "")
     optimized = dict(p)
     suggestions = []
     savings = 0
 
-    # Check old_string uniqueness
     path = Path(file_path)
     if path.exists() and old_string:
         try:
@@ -277,13 +487,28 @@ def _optimize_edit(p: dict):
                 )
             elif count == 0:
                 suggestions.append("old_string NOT FOUND in file - check exact whitespace/indentation")
-        except Exception:
-            pass
+        except OSError as exc:
+            _log_event(
+                logging.WARNING,
+                "edit_optimization_probe_failed",
+                file_path=file_path,
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
+            suggestions.append(f"Could not read file to verify old_string: {exc}")
 
     return optimized, suggestions, savings
 
 
 def _optimize_write(p: dict):
+    """Warn when a Write target's parent directory does not exist.
+
+    Args:
+        p: Original Write parameters.
+
+    Returns:
+        Tuple of (optimized params, suggestion list, estimated token savings).
+    """
     file_path = p.get("file_path", "")
     optimized = dict(p)
     suggestions = []
@@ -300,48 +525,49 @@ def _optimize_write(p: dict):
 # TOOL 2: AST CODE NAVIGATION (80-95% savings)
 # =============================================================================
 
-@mcp.tool()
+@_tool(
+    annotations=_annotations("Navigate code structure", True, False, True),
+    structured_output=False,
+)
 @mcp_tool_handler
-def ast_navigate_code(file_path: str, show_methods: bool = False) -> str:
+def ast_navigate_code(
+    file_path: Annotated[str, Field(description="Path to the code file to analyze. Supported extensions: .py (stdlib AST), .java, .ts, .tsx, .js (regex).")],
+    show_methods: Annotated[bool, Field(description="When true, include method and function signatures in the output. When false, only top-level declarations are returned.")] = False,
+) -> str:
     """Extract code structure without reading full file content.
 
     Uses AST parsing for Python, regex for Java/TypeScript/JavaScript.
     Returns: package, imports, classes, interfaces, methods with line numbers.
     Saves 80-95% tokens compared to reading the full file.
 
-    Args:
-        file_path: Path to code file (.java, .py, .ts, .tsx, .js)
-        show_methods: Include method signatures in output
+    Use this to orient in an unfamiliar file before reading any of it. It is
+    read-only and does not follow imports into other files.
     """
-    try:
-        path = Path(file_path)
-        if not path.exists():
-            return to_json({"success": False, "error": f"File not found: {file_path}"})
+    path = Path(file_path)
+    if not path.exists():
+        return to_json({"success": False, "error": f"File not found: {file_path}"})
 
-        ext = path.suffix.lower()
-        content = path.read_text(encoding="utf-8", errors="ignore")
-        line_count = content.count("\n") + 1
+    ext = path.suffix.lower()
+    content = path.read_text(encoding="utf-8", errors="ignore")
+    line_count = content.count("\n") + 1
 
-        if ext == ".java":
-            result = _navigate_java(content, show_methods)
-        elif ext in (".ts", ".tsx"):
-            result = _navigate_typescript(content, show_methods)
-        elif ext == ".py":
-            result = _navigate_python(file_path, content, show_methods)
-        elif ext == ".js":
-            result = _navigate_typescript(content, show_methods)
-            result["language"] = "javascript"
-        else:
-            return to_json({"success": False, "error": f"Unsupported: {ext}"})
+    if ext == ".java":
+        result = _navigate_java(content, show_methods)
+    elif ext in (".ts", ".tsx"):
+        result = _navigate_typescript(content, show_methods)
+    elif ext == ".py":
+        result = _navigate_python(file_path, content, show_methods)
+    elif ext == ".js":
+        result = _navigate_typescript(content, show_methods)
+        result["language"] = "javascript"
+    else:
+        return to_json({"success": False, "error": f"Unsupported: {ext}"})
 
-        result["file"] = file_path
-        result["total_lines"] = line_count
-        result["tokens_saved_estimate"] = line_count * 80  # ~80 tokens/line saved
-        result["success"] = True
-        return to_json(result)
-
-    except Exception as e:
-        return to_json({"success": False, "error": str(e)})
+    result["file"] = file_path
+    result["total_lines"] = line_count
+    result["tokens_saved_estimate"] = line_count * 80  # ~80 tokens/line saved
+    result["success"] = True
+    return to_json(result)
 
 
 def _navigate_java(content: str, show_methods: bool) -> dict:
@@ -393,36 +619,66 @@ def _navigate_typescript(content: str, show_methods: bool) -> dict:
     return result
 
 
+_PY_FUNCTION_NODES = (ast_module.FunctionDef, ast_module.AsyncFunctionDef)
+
+
 def _navigate_python(file_path: str, content: str, show_methods: bool) -> dict:
+    """Extract imports, classes, and module-level functions via the stdlib AST.
+
+    Functions are taken from the module body rather than a full tree walk, so
+    methods and closures are not misreported as module-level functions. Both
+    ``def`` and ``async def`` are recognized.
+
+    Args:
+        file_path: Path used only for the syntax-error message.
+        content: Full source text.
+        show_methods: When true, list each class's method names.
+
+    Returns:
+        Dict with language, imports, classes, and functions.
+    """
     try:
         tree = ast_module.parse(content, filename=file_path)
-    except SyntaxError:
-        return {"language": "python", "error": "Syntax error in file"}
+    except SyntaxError as exc:
+        _log_event(
+            logging.INFO,
+            "python_parse_failed",
+            file_path=file_path,
+            lineno=exc.lineno,
+            error=str(exc.msg),
+        )
+        return {
+            "language": "python",
+            "error": "Syntax error in file at line %s: %s" % (exc.lineno, exc.msg),
+        }
 
     imports = []
-    classes = []
-    functions = []
-
     for node in ast_module.walk(tree):
         if isinstance(node, ast_module.Import):
             imports.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast_module.ImportFrom):
-            if node.module:
-                imports.append(node.module)
-        elif isinstance(node, ast_module.ClassDef):
+        elif isinstance(node, ast_module.ImportFrom) and node.module:
+            imports.append(node.module)
+
+    classes = []
+    functions = []
+    for node in tree.body:
+        if isinstance(node, ast_module.ClassDef):
             cls = {"name": node.name, "line": node.lineno}
             if show_methods:
                 cls["methods"] = [
-                    m.name for m in node.body if isinstance(m, ast_module.FunctionDef)
+                    member.name
+                    for member in node.body
+                    if isinstance(member, _PY_FUNCTION_NODES)
                 ]
             classes.append(cls)
-        elif isinstance(node, ast_module.FunctionDef):
-            # Only top-level functions (not class methods)
-            for parent in ast_module.walk(tree):
-                if isinstance(parent, ast_module.ClassDef) and node in parent.body:
-                    break
-            else:
-                functions.append({"name": node.name, "line": node.lineno})
+        elif isinstance(node, _PY_FUNCTION_NODES):
+            functions.append(
+                {
+                    "name": node.name,
+                    "line": node.lineno,
+                    "is_async": isinstance(node, ast_module.AsyncFunctionDef),
+                }
+            )
 
     return {
         "language": "python",
@@ -436,70 +692,79 @@ def _navigate_python(file_path: str, content: str, show_methods: bool) -> dict:
 # TOOL 3: SMART FILE ANALYSIS
 # =============================================================================
 
-@mcp.tool()
+@_tool(
+    annotations=_annotations("Analyze read strategy", True, False, True),
+    structured_output=False,
+)
 @mcp_tool_handler
-def smart_read_analyze(file_path: str) -> str:
+def smart_read_analyze(
+    file_path: Annotated[str, Field(description="Path to the file to size and classify before reading it.")],
+) -> str:
     """Analyze a file and recommend optimal reading strategy.
 
     Returns file size, line count, and strategy (small/medium/large/very_large)
     with specific offset/limit recommendations.
 
-    Args:
-        file_path: Path to the file to analyze
+    Use this when unsure whether a file is safe to read in full. It only reads
+    file metadata and line counts, never the content.
     """
+    path = Path(file_path)
+    if not path.exists():
+        return to_json({"success": False, "error": f"File not found: {file_path}"})
+
+    size = path.stat().st_size
+    size_kb = size / 1024
+
     try:
-        path = Path(file_path)
-        if not path.exists():
-            return to_json({"success": False, "error": f"File not found: {file_path}"})
+        line_count = _count_lines(path)
+    except OSError as exc:
+        _log_event(
+            logging.WARNING,
+            "line_count_failed",
+            file_path=file_path,
+            error_type=type(exc).__name__,
+            error=str(exc)[:200],
+        )
+        line_count = 0
 
-        size = path.stat().st_size
-        size_kb = size / 1024
+    if line_count == 0:
+        strategy = {"type": "binary", "recommendation": "Binary file - use metadata only"}
+    elif line_count < 100:
+        strategy = {
+            "type": "small",
+            "recommendation": "Read full content",
+            "params": {},
+        }
+    elif line_count < 500:
+        strategy = {
+            "type": "medium",
+            "recommendation": "Read full or with limit",
+            "params": {"limit": 500},
+        }
+    elif line_count < 2000:
+        strategy = {
+            "type": "large",
+            "recommendation": "Use offset/limit - read in chunks",
+            "params": {"offset": 0, "limit": 500},
+            "alternative": "Use ast_navigate_code for code files",
+        }
+    else:
+        strategy = {
+            "type": "very_large",
+            "recommendation": "Use Grep for targeted search or AST for structure",
+            "params": {"offset": 0, "limit": 500},
+            "alternative": "Grep with head_limit=100 for specific patterns",
+        }
 
-        try:
-            line_count = sum(1 for _ in open(path, "rb"))
-        except Exception:
-            line_count = 0
-
-        if line_count == 0:
-            strategy = {"type": "binary", "recommendation": "Binary file - use metadata only"}
-        elif line_count < 100:
-            strategy = {
-                "type": "small",
-                "recommendation": "Read full content",
-                "params": {},
-            }
-        elif line_count < 500:
-            strategy = {
-                "type": "medium",
-                "recommendation": "Read full or with limit",
-                "params": {"limit": 500},
-            }
-        elif line_count < 2000:
-            strategy = {
-                "type": "large",
-                "recommendation": "Use offset/limit - read in chunks",
-                "params": {"offset": 0, "limit": 500},
-                "alternative": "Use ast_navigate_code for code files",
-            }
-        else:
-            strategy = {
-                "type": "very_large",
-                "recommendation": "Use Grep for targeted search or AST for structure",
-                "params": {"offset": 0, "limit": 500},
-                "alternative": "Grep with head_limit=100 for specific patterns",
-            }
-
-        return to_json({
-            "success": True,
-            "file": file_path,
-            "size_bytes": size,
-            "size_kb": round(size_kb, 2),
-            "lines": line_count,
-            "strategy": strategy,
-            "estimated_tokens": line_count * 80,
-        })
-    except Exception as e:
-        return to_json({"success": False, "error": str(e)})
+    return to_json({
+        "success": True,
+        "file": file_path,
+        "size_bytes": size,
+        "size_kb": round(size_kb, 2),
+        "lines": line_count,
+        "strategy": strategy,
+        "estimated_tokens": line_count * 80,
+    })
 
 
 # =============================================================================
@@ -507,24 +772,64 @@ def smart_read_analyze(file_path: str) -> str:
 # =============================================================================
 
 def _fingerprint(text: str) -> str:
-    return hashlib.md5(text.encode("utf-8", errors="ignore")).hexdigest()
+    """Hash a normalized line for duplicate detection.
+
+    SHA-256 is used rather than MD5 because MD5 is unavailable when the host
+    OpenSSL runs in FIPS mode, which would make the whole tool raise.
+
+    Args:
+        text: Normalized line text.
+
+    Returns:
+        Hex digest string.
+    """
+    return hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
 
 
-@mcp.tool()
+def _load_contexts(contexts: str):
+    """Parse and size-check the contexts JSON payload.
+
+    Args:
+        contexts: JSON object string with document text values.
+
+    Returns:
+        Tuple of (parsed dict or None, error string or None).
+    """
+    if len(contexts) > _MAX_CONTEXT_BYTES:
+        return None, (
+            "contexts payload is %d characters, exceeding the limit of %d. "
+            "Split the documents or raise TOKEN_OPTIMIZER_MAX_CONTEXT_BYTES."
+            % (len(contexts), _MAX_CONTEXT_BYTES)
+        )
+    try:
+        parsed = json.loads(contexts)
+    except (json.JSONDecodeError, TypeError) as exc:
+        return None, "Invalid JSON: %s" % exc
+    if not isinstance(parsed, dict):
+        return None, "contexts must be a JSON object"
+    return parsed, None
+
+
+@_tool(
+    annotations=_annotations("Deduplicate context documents", True, False, True),
+    structured_output=False,
+)
 @mcp_tool_handler
-def deduplicate_context(contexts: str) -> str:
+def deduplicate_context(
+    contexts: Annotated[str, Field(description="JSON object string with any of the keys 'srs', 'readme', 'claude_md', whose values are the full document texts. Keys are processed in that priority order, so a line is kept in the highest-priority document that contains it.")],
+) -> str:
     """Remove duplicate content across SRS, README, and CLAUDE.md.
 
     Only applies deduplication if it saves > 20% of total context space.
     Uses fingerprint-based line hashing with priority order.
 
-    Args:
-        contexts: JSON string with keys 'srs', 'readme', 'claude_md' (text values)
+    Use this before injecting several overlapping project documents into one
+    prompt. It returns new text and never writes to disk. Use dedup_estimate
+    first if you only want to know whether it would help.
     """
-    try:
-        ctx = json.loads(contexts)
-    except (json.JSONDecodeError, TypeError):
-        return to_json({"success": False, "error": "Invalid JSON"})
+    ctx, err = _load_contexts(contexts)
+    if err:
+        return to_json({"success": False, "error": err})
 
     texts = {}
     for key in _DEDUP_PRIORITY:
@@ -587,18 +892,22 @@ def deduplicate_context(contexts: str) -> str:
         })
 
 
-@mcp.tool()
+@_tool(
+    annotations=_annotations("Estimate deduplication savings", True, False, True),
+    structured_output=False,
+)
 @mcp_tool_handler
-def dedup_estimate(contexts: str) -> str:
+def dedup_estimate(
+    contexts: Annotated[str, Field(description="JSON object string with any of the keys 'srs', 'readme', 'claude_md', whose values are the full document texts.")],
+) -> str:
     """Estimate deduplication savings without actually deduplicating.
 
-    Args:
-        contexts: JSON string with keys 'srs', 'readme', 'claude_md'
+    Use this to decide whether calling deduplicate_context is worthwhile. It
+    returns only the ratio and byte counts, never the rewritten documents.
     """
-    try:
-        ctx = json.loads(contexts)
-    except (json.JSONDecodeError, TypeError):
-        return to_json({"success": False, "error": "Invalid JSON"})
+    ctx, err = _load_contexts(contexts)
+    if err:
+        return to_json({"success": False, "error": err})
 
     texts = {}
     for key in _DEDUP_PRIORITY:
@@ -642,96 +951,155 @@ def dedup_estimate(contexts: str) -> str:
 # TOOL 6: CONTEXT BUDGET STATUS
 # =============================================================================
 
-@mcp.tool()
+@_tool(
+    annotations=_annotations("Context budget status", True, False, True),
+    structured_output=False,
+)
 @mcp_tool_handler
 def context_budget_status() -> str:
     """Check current context budget usage (logs + sessions directories).
 
-    Monitors ~/.claude/memory/ size against 200KB budget.
-    Alerts when usage exceeds 85%.
+    Monitors the memory directory's size against a 200KB budget and alerts
+    when usage exceeds 85%.
+
+    Use this to decide whether stored session data needs archiving. It is
+    read-only. The directory walk is capped (default 50000 files) so a very
+    large tree cannot make this call run unbounded; the response reports
+    whether the cap was hit.
     """
-    try:
-        total_bytes = 0
-        file_count = 0
+    total_bytes = 0
+    file_count = 0
+    truncated = False
 
-        if MEMORY_PATH.exists():
-            for f in MEMORY_PATH.rglob("*"):
-                if f.is_file():
-                    total_bytes += f.stat().st_size
+    if MEMORY_PATH.exists():
+        for entry in MEMORY_PATH.rglob("*"):
+            if file_count >= _MAX_BUDGET_SCAN_FILES:
+                truncated = True
+                _log_event(
+                    logging.WARNING,
+                    "budget_scan_truncated",
+                    path=str(MEMORY_PATH),
+                    cap=_MAX_BUDGET_SCAN_FILES,
+                )
+                break
+            try:
+                if entry.is_file():
+                    total_bytes += entry.stat().st_size
                     file_count += 1
+            except OSError as exc:
+                _log_event(
+                    logging.DEBUG,
+                    "budget_scan_stat_skipped",
+                    path=str(entry),
+                    error=str(exc)[:200],
+                )
 
-        usage_pct = (total_bytes / CONTEXT_BUDGET_BYTES) * 100 if CONTEXT_BUDGET_BYTES > 0 else 0
-        alert = usage_pct >= 85
+    usage_pct = (total_bytes / CONTEXT_BUDGET_BYTES) * 100 if CONTEXT_BUDGET_BYTES > 0 else 0
+    alert = usage_pct >= 85
 
-        return to_json({
-            "success": True,
-            "total_bytes": total_bytes,
-            "total_kb": round(total_bytes / 1024, 2),
-            "budget_kb": round(CONTEXT_BUDGET_BYTES / 1024, 2),
-            "usage_pct": round(usage_pct, 1),
-            "file_count": file_count,
-            "alert": alert,
-            "recommendation": "Archive old sessions to free space" if alert else "Within budget",
-        })
-    except Exception as e:
-        return to_json({"success": False, "error": str(e)})
+    return to_json({
+        "success": True,
+        "scanned_path": str(MEMORY_PATH),
+        "total_bytes": total_bytes,
+        "total_kb": round(total_bytes / 1024, 2),
+        "budget_kb": round(CONTEXT_BUDGET_BYTES / 1024, 2),
+        "usage_pct": round(usage_pct, 1),
+        "file_count": file_count,
+        "scan_truncated": truncated,
+        "alert": alert,
+        "recommendation": "Archive old sessions to free space" if alert else "Within budget",
+    })
 
 
 # =============================================================================
 # TOOL 7: OPTIMIZATION STATISTICS
 # =============================================================================
 
-@mcp.tool()
+@_tool(
+    annotations=_annotations("Optimization statistics", True, False, True),
+    structured_output=False,
+)
 @mcp_tool_handler
-def get_optimization_stats(date: str = "") -> str:
+def get_optimization_stats(
+    date: Annotated[str, Field(description="Date filter in YYYY-MM-DD form. Empty string means today. Entries are matched on the date prefix of their ISO timestamp.")] = "",
+) -> str:
     """Get optimization statistics from logged data.
 
-    Args:
-        date: Date filter (YYYY-MM-DD). Empty = today.
+    Use this to report how much the optimizer saved on a given day. It is
+    read-only. The log is streamed line by line and the number of lines read is
+    capped (default 200000) so a very large log cannot exhaust memory; the
+    response reports whether the cap was hit.
     """
-    try:
-        target_date = date or datetime.now().strftime("%Y-%m-%d")
+    target_date = date or datetime.now().strftime("%Y-%m-%d")
 
-        if not OPTIMIZATION_LOG.exists():
-            return to_json({
-                "success": True,
-                "date": target_date,
-                "total_optimizations": 0,
-                "message": "No optimization data yet",
-            })
+    if not OPTIMIZATION_LOG.exists():
+        return to_json({
+            "success": True,
+            "date": target_date,
+            "log_path": str(OPTIMIZATION_LOG),
+            "total_calls": 0,
+            "message": "No optimization data yet",
+        })
 
-        total = 0
-        optimized_count = 0
-        total_savings = 0
-        by_tool = {}
+    total = 0
+    optimized_count = 0
+    total_savings = 0
+    malformed = 0
+    lines_read = 0
+    truncated = False
+    by_tool = {}
 
-        for line in OPTIMIZATION_LOG.read_text(encoding="utf-8").splitlines():
+    with open(OPTIMIZATION_LOG, "r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            lines_read += 1
+            if lines_read > _MAX_STATS_LINES:
+                truncated = True
+                _log_event(
+                    logging.WARNING,
+                    "stats_scan_truncated",
+                    log_path=str(OPTIMIZATION_LOG),
+                    cap=_MAX_STATS_LINES,
+                )
+                break
             if not line.strip():
                 continue
             try:
                 entry = json.loads(line)
-                if target_date not in entry.get("timestamp", ""):
-                    continue
-                total += 1
-                tool = entry.get("tool", "unknown")
-                if entry.get("optimized"):
-                    optimized_count += 1
-                total_savings += entry.get("token_savings", 0)
-                by_tool[tool] = by_tool.get(tool, 0) + 1
             except (json.JSONDecodeError, TypeError):
+                malformed += 1
                 continue
+            if not isinstance(entry, dict):
+                malformed += 1
+                continue
+            if not str(entry.get("timestamp", "")).startswith(target_date):
+                continue
+            total += 1
+            tool = entry.get("tool", "unknown")
+            if entry.get("optimized"):
+                optimized_count += 1
+            total_savings += entry.get("token_savings", 0) or 0
+            by_tool[tool] = by_tool.get(tool, 0) + 1
 
-        return to_json({
-            "success": True,
-            "date": target_date,
-            "total_calls": total,
-            "optimized_calls": optimized_count,
-            "optimization_rate": f"{(optimized_count/total*100):.1f}%" if total > 0 else "0%",
-            "total_token_savings": total_savings,
-            "by_tool": by_tool,
-        })
-    except Exception as e:
-        return to_json({"success": False, "error": str(e)})
+    if malformed:
+        _log_event(
+            logging.WARNING,
+            "stats_malformed_lines",
+            log_path=str(OPTIMIZATION_LOG),
+            malformed=malformed,
+        )
+
+    return to_json({
+        "success": True,
+        "date": target_date,
+        "log_path": str(OPTIMIZATION_LOG),
+        "total_calls": total,
+        "optimized_calls": optimized_count,
+        "optimization_rate": f"{(optimized_count/total*100):.1f}%" if total > 0 else "0%",
+        "total_token_savings": total_savings,
+        "by_tool": by_tool,
+        "malformed_lines": malformed,
+        "scan_truncated": truncated,
+    })
 
 
 # =============================================================================
@@ -739,7 +1107,17 @@ def get_optimization_stats(date: str = "") -> str:
 # =============================================================================
 
 def _log_opt(tool: str, optimized: bool, savings: int, suggestion_count: int):
-    """Internal: append optimization entry to log via JsonlAppender."""
+    """Append an optimization entry to the JSONL log.
+
+    A logging failure must not fail the optimization call that triggered it,
+    so the error is recorded to stderr and execution continues.
+
+    Args:
+        tool: Tool name that was optimized.
+        optimized: Whether any optimization was applied.
+        savings: Estimated tokens saved.
+        suggestion_count: Number of suggestions produced.
+    """
     try:
         _opt_logger.append({
             "tool": tool,
@@ -747,131 +1125,134 @@ def _log_opt(tool: str, optimized: bool, savings: int, suggestion_count: int):
             "token_savings": savings,
             "suggestions": suggestion_count,
         })
-    except Exception:
-        pass
+    except OSError as exc:
+        _log_event(
+            logging.WARNING,
+            "optimization_log_write_failed",
+            log_path=str(OPTIMIZATION_LOG),
+            error_type=type(exc).__name__,
+            error=str(exc)[:200],
+        )
 
 
-@mcp.tool()
+@_tool(
+    annotations=_annotations("Log optimization event", False, False, False),
+    structured_output=False,
+)
 @mcp_tool_handler
 def log_optimization(
-    tool: str,
-    optimized: bool = False,
-    token_savings: int = 0,
-    details: str = ""
+    tool: Annotated[str, Field(description="Name of the tool whose call was optimized.")],
+    optimized: Annotated[bool, Field(description="True when an optimization was actually applied, false when the call was left unchanged.")] = False,
+    token_savings: Annotated[int, Field(description="Estimated number of tokens saved by the optimization.")] = 0,
+    details: Annotated[str, Field(description="Free-text notes stored alongside the entry.")] = "",
 ) -> str:
     """Manually log an optimization event for tracking.
 
-    Args:
-        tool: Tool name that was optimized
-        optimized: Whether optimization was applied
-        token_savings: Estimated tokens saved
-        details: Additional details
+    Use this to record an optimization applied outside optimize_tool_call,
+    which already logs its own events. Each call appends one line, so repeated
+    identical calls produce repeated entries.
     """
-    try:
-        LOGS_PATH.mkdir(parents=True, exist_ok=True)
-        entry = {
-            "timestamp": datetime.now().isoformat(),
-            "tool": tool,
-            "optimized": optimized,
-            "token_savings": token_savings,
-            "details": details,
-        }
-        with open(OPTIMIZATION_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, default=str) + "\n")
+    _opt_logger.append({
+        "tool": tool,
+        "optimized": optimized,
+        "token_savings": token_savings,
+        "details": details,
+    })
 
-        return to_json({"success": True, "logged": True, "tool": tool})
-    except Exception as e:
-        return to_json({"success": False, "error": str(e)})
+    return to_json({
+        "success": True,
+        "logged": True,
+        "tool": tool,
+        "log_path": str(OPTIMIZATION_LOG),
+    })
 
 
 # =============================================================================
 # TOOL 9 & 10: CONVENIENCE WRAPPERS
 # =============================================================================
 
-@mcp.tool()
+@_tool(
+    annotations=_annotations("Optimize Read parameters", True, False, True),
+    structured_output=False,
+)
 @mcp_tool_handler
 def optimize_read_params(
-    file_path: str,
-    offset: int = -1,
-    limit: int = -1
+    file_path: Annotated[str, Field(description="Path of the file that is about to be read.")],
+    offset: Annotated[int, Field(description="Offset already chosen by the caller, or -1 when not set. A value other than -1 is preserved as-is.")] = -1,
+    limit: Annotated[int, Field(description="Limit already chosen by the caller, or -1 when not set. A value other than -1 is preserved as-is.")] = -1,
 ) -> str:
     """Get optimized Read parameters for a file.
 
     Returns recommended offset/limit based on file size, access count,
     and whether AST navigation would be more efficient.
 
-    Args:
-        file_path: File to read
-        offset: Current offset (-1 = not set)
-        limit: Current limit (-1 = not set)
+    Use this immediately before a Read on a file of unknown size. It is
+    read-only and returns parameters rather than performing the read.
     """
-    try:
-        path = Path(file_path)
-        if not path.exists():
-            return to_json({"success": True, "params": {"file_path": file_path},
-                          "note": "File not found - use provided params"})
+    path = Path(file_path)
+    if not path.exists():
+        return to_json({"success": True, "params": {"file_path": file_path},
+                        "note": "File not found - use provided params"})
 
-        line_count = sum(1 for _ in open(path, "rb"))
-        ext = path.suffix.lower()
+    line_count = _count_lines(path)
+    ext = path.suffix.lower()
 
-        _file_access_count[file_path] = _file_access_count.get(file_path, 0) + 1
+    access_count = _record_access(file_path)
 
-        result = {"file_path": file_path}
-        notes = []
+    result = {"file_path": file_path}
+    notes = []
 
-        if line_count <= 100:
-            notes.append(f"Small file ({line_count} lines) - read full")
-        elif line_count <= 500:
-            if offset == -1 and limit == -1:
-                result["limit"] = 500
-                notes.append(f"Medium file ({line_count} lines)")
-        elif line_count <= 2000:
-            if offset == -1:
-                result["offset"] = 0
-            if limit == -1:
-                result["limit"] = 500
-            notes.append(f"Large file ({line_count} lines) - chunked read recommended")
-        else:
-            if offset == -1:
-                result["offset"] = 0
-            if limit == -1:
-                result["limit"] = 200
-            notes.append(f"Very large file ({line_count} lines) - use Grep or AST")
+    if line_count <= 100:
+        notes.append(f"Small file ({line_count} lines) - read full")
+    elif line_count <= 500:
+        if offset == -1 and limit == -1:
+            result["limit"] = 500
+            notes.append(f"Medium file ({line_count} lines)")
+    elif line_count <= 2000:
+        if offset == -1:
+            result["offset"] = 0
+        if limit == -1:
+            result["limit"] = 500
+        notes.append(f"Large file ({line_count} lines) - chunked read recommended")
+    else:
+        if offset == -1:
+            result["offset"] = 0
+        if limit == -1:
+            result["limit"] = 200
+        notes.append(f"Very large file ({line_count} lines) - use Grep or AST")
 
-        if ext in (".java", ".py", ".ts", ".tsx") and line_count > 200:
-            notes.append("Code file: ast_navigate_code saves 80-95% tokens")
+    if ext in (".java", ".py", ".ts", ".tsx") and line_count > 200:
+        notes.append("Code file: ast_navigate_code saves 80-95% tokens")
 
-        if _file_access_count[file_path] >= 3:
-            notes.append(f"Accessed {_file_access_count[file_path]}x - consider caching")
+    if access_count >= 3:
+        notes.append(f"Accessed {access_count}x - consider caching")
 
-        return to_json({
-            "success": True,
-            "params": result,
-            "lines": line_count,
-            "access_count": _file_access_count[file_path],
-            "notes": notes,
-        })
-    except Exception as e:
-        return to_json({"success": False, "error": str(e)})
+    return to_json({
+        "success": True,
+        "params": result,
+        "lines": line_count,
+        "access_count": access_count,
+        "notes": notes,
+    })
 
 
-@mcp.tool()
+@_tool(
+    annotations=_annotations("Optimize Grep parameters", True, False, True),
+    structured_output=False,
+)
 @mcp_tool_handler
 def optimize_grep_params(
-    pattern: str,
-    path: str = "",
-    head_limit: int = -1,
-    output_mode: str = ""
+    pattern: Annotated[str, Field(description="Regex search pattern that will be passed to Grep.")],
+    path: Annotated[str, Field(description="Directory or file to restrict the search to. Empty means no restriction, which is flagged as a savings opportunity.")] = "",
+    head_limit: Annotated[int, Field(description="head_limit already chosen by the caller, or -1 when not set. When -1 a default of 100 is applied.")] = -1,
+    output_mode: Annotated[str, Field(description="output_mode already chosen by the caller, or empty when not set. When empty, 'files_with_matches' is applied for an initial search.")] = "",
 ) -> str:
     """Get optimized Grep parameters.
 
     Enforces head_limit default, recommends output_mode, flags broad patterns.
 
-    Args:
-        pattern: Search pattern
-        path: Search path
-        head_limit: Current head_limit (-1 = not set)
-        output_mode: Current output_mode (empty = not set)
+    Use this before a Grep whose result size is unpredictable. It computes
+    parameters only and performs no filesystem access.
     """
     optimized = {"pattern": pattern}
     notes = []
