@@ -2,7 +2,7 @@
 
 ![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-blue)
 ![License MIT](https://img.shields.io/badge/License-MIT-green)
-![Part of claude-workflow-engine](https://img.shields.io/badge/Part%20of-claude--workflow--engine-orange)
+![Part of ai-native-sdlc-engine](https://img.shields.io/badge/Part%20of-claude--workflow--engine-orange)
 
 An MCP server that intercepts and optimizes Claude Code tool calls before they execute, delivering **60-85% overall token reduction** through four complementary strategies: pre-execution tool call interception with automatic parameter tuning, AST-based code navigation that returns class/method structure instead of raw file content (80-95% savings on code exploration), smart file analysis that selects the right read strategy based on file size and type, and fingerprint-based context deduplication that removes repeated content across SRS, README, and CLAUDE.md before it enters the context window.
 
@@ -211,7 +211,7 @@ Response:
 
 ## Integration with Claude Workflow Engine
 
-`mcp-token-optimizer` is one of 13 MCP servers in the [claude-workflow-engine](https://github.com/techdeveloper-org/claude-workflow-engine) ecosystem. It operates as a **pre-execution layer** that applies before any file or search tool runs.
+`mcp-token-optimizer` is one of 13 MCP servers in the [ai-native-sdlc-engine](https://github.com/techdeveloper-org/ai-native-sdlc-engine) ecosystem. It operates as a **pre-execution layer** that applies before any file or search tool runs.
 
 Within the LangGraph pipeline:
 
@@ -234,7 +234,7 @@ The server is registered alongside the other 12 servers in `~/.claude/settings.j
 
 ### AST navigation
 
-For Python files, `ast_navigate_code` uses the stdlib `ast` module for a fully accurate parse tree. For Java, TypeScript, and JavaScript it uses targeted regex patterns that extract structural declarations (class, interface, method, export) without parsing the full grammar. This makes the tool fast and dependency-free while covering the four languages in the claude-workflow-engine codebase.
+For Python files, `ast_navigate_code` uses the stdlib `ast` module for a fully accurate parse tree. For Java, TypeScript, and JavaScript it uses targeted regex patterns that extract structural declarations (class, interface, method, export) without parsing the full grammar. This makes the tool fast and dependency-free while covering the four languages in the ai-native-sdlc-engine codebase.
 
 ### Smart read tiers
 
@@ -271,4 +271,4 @@ MIT. See [LICENSE](LICENSE) for details.
 
 ---
 
-Part of the [claude-workflow-engine](https://github.com/techdeveloper-org/claude-workflow-engine) ecosystem — 13 MCP servers, 295 tools, built for automated Claude Code development workflows.
+Part of the [ai-native-sdlc-engine](https://github.com/techdeveloper-org/ai-native-sdlc-engine) ecosystem — 13 MCP servers, 295 tools, built for automated Claude Code development workflows.
